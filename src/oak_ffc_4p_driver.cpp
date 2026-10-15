@@ -52,6 +52,9 @@ void FFC4PDriver::DeclareRosParameters() {
   // bad cable / connector / shielding), forcing "super" (5Gbps) avoids
   // X_LINK_ERROR / USB-disconnect stalls.  Per-drone override via inventory.
   declare_parameter("usb_speed", "super_plus");
+  // true: the four images carry the instant they were taken (middle of the exposure of the
+  // sync master's frame). false: the instant this computer received them, after the USB transfer.
+  declare_parameter("capture_timestamps", true);
 }
 
 void FFC4PDriver::InitializeRosParameters() {
@@ -75,6 +78,7 @@ void FFC4PDriver::InitializeRosParameters() {
   jpeg_quality_ = get_parameter("jpeg_quality").as_int();
   use_chip_mjpeg_ = get_parameter("use_chip_mjpeg").as_bool();  // [DBG] Option 2
   usb_speed_str_ = get_parameter("usb_speed").as_string();
+  capture_timestamps_ = get_parameter("capture_timestamps").as_bool();
 }
 
 bool FFC4PDriver::CreateDevice() {
@@ -329,6 +333,29 @@ void FFC4PDriver::StreamVideo() {
     }
 
     auto arrival_timestamp = get_clock()->now();
+    const auto steady_arrival = std::chrono::steady_clock::now();
+
+    // The stamp of the four images. The cameras are hardware-synced, so one instant serves all
+    // four (the estimator and depth_estimation group them by an identical stamp): the middle of
+    // the exposure of the sync master's frame. DepthAI gives it on this computer's steady clock
+    // (dai::Clock, kept in sync with the device's), not on the ROS clock, so it is moved onto the
+    // ROS clock by its age at arrival. The arrival time itself comes after the USB transfer:
+    // tens of ms late, and late by more or less with the load of this computer.
+    rclcpp::Time image_stamp = arrival_timestamp;
+    if (capture_timestamps_) {
+      auto master = msg_data->get<dai::ImgFrame>(sync_master_);
+      if (master) {
+        const int64_t age_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            steady_arrival - master->getTimestamp(dai::CameraExposureOffset::MIDDLE)).count();
+        if (age_ns > 0 && age_ns < 1000000000LL) {
+          image_stamp = arrival_timestamp - rclcpp::Duration::from_nanoseconds(age_ns);
+        } else {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                               "capture time %.3f s before arrival, not plausible: stamping with the arrival time",
+                               age_ns * 1e-9);
+        }
+      }
+    }
 
     total_width = 0;
     for (const auto &cam_name_socket : name_socket_) {
@@ -442,7 +469,7 @@ void FFC4PDriver::StreamVideo() {
       auto dbg_t3c = dbg_clk::now();
       // Re-encode as single JPEG
       std_msgs::msg::Header header;
-      header.stamp = arrival_timestamp;
+      header.stamp = image_stamp;
       header.frame_id = "depth ai";
       auto compressed_msg = CompressImage(asm_mat, "bgr8", header);
       auto dbg_t3d = dbg_clk::now();
@@ -467,7 +494,7 @@ void FFC4PDriver::StreamVideo() {
       // [DBG] OPTION 2: chip already produced MJPEG bytes. Just publish them.
       auto dbg_t3 = dbg_clk::now();
       std_msgs::msg::Header header;
-      header.stamp = arrival_timestamp;
+      header.stamp = image_stamp;
       header.frame_id = "depth ai";
       for (const auto &cam_name_socket : name_socket_) {
         auto packet = msg_data->get<dai::ImgFrame>(cam_name_socket.first);
@@ -500,7 +527,7 @@ void FFC4PDriver::StreamVideo() {
             })});
       }
       std_msgs::msg::Header header;
-      header.stamp = arrival_timestamp;
+      header.stamp = image_stamp;
       header.frame_id = "depth ai";
       for (auto &j : jobs) {
         auto buf = j.fut.get();
@@ -533,7 +560,7 @@ void FFC4PDriver::StreamVideo() {
       t_assemble.add(std::chrono::duration_cast<std::chrono::microseconds>(dbg_t3 - dbg_t2).count());
 
       std_msgs::msg::Header header;
-      header.stamp = arrival_timestamp;
+      header.stamp = image_stamp;
       header.frame_id = "depth ai";
 
       if (compress_images_) {

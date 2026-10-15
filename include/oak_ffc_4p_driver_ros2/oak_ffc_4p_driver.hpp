@@ -134,6 +134,7 @@ private:
   // USB speed cap: "super_plus" (default, 10Gbps), "super" (5Gbps), "high"
   // (480Mbps).  Drop to "super" on drones where the OAK link is marginal.
   std::string usb_speed_str_;
+  bool capture_timestamps_;
 
   /** device variables **/
   // pointer to the device
